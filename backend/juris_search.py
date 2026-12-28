@@ -3,73 +3,48 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 from loguru import logger
 
-from backend.config import FAISS_SERVER, SAIJ_API_KEY
+from backend.config import SAIJ_API_KEY
+from backend.faiss_index.search import buscar_en_faiss as faiss_buscar_local
+
 
 class SaijAPI:
     BASE_URL = "https://juridica.ar/api/v1/search"
     API_KEY = SAIJ_API_KEY
 
-    def buscar(
-        self,
-        consulta: str,
-        tipo: str = "legislacion",
-        limit: int = 5
-    ):
-        headers = {
-            "Authorization": f"Bearer {self.API_KEY}"
-        }
-
-        params = {
-            "q": consulta,
-            "tipo": tipo,
-            "limit": limit
-        }
+    def buscar(self, consulta: str, tipo: str = "legislacion", limit: int = 5):
+        headers = {"Authorization": f"Bearer {self.API_KEY}"}
+        params = {"q": consulta, "tipo": tipo, "limit": limit}
 
         try:
             resp = requests.get(
                 self.BASE_URL,
                 headers=headers,
                 params=params,
-                timeout=10
+                timeout=10,
             )
-
             resp.raise_for_status()
-
             return resp.json().get("results", [])
-
         except Exception as e:
-
-            logger.error(
-                f"Error al consultar SAIJ API: {e}"
-            )
-
+            logger.error(f"Error al consultar SAIJ API: {e}")
             return [{
                 "titulo": "SAIJ no disponible",
                 "contenido": "No se pudo conectar con la API de SAIJ.",
                 "link": None,
                 "tribunal": None,
                 "fecha": None,
-                "origen": "SAIJ API"
+                "origen": "SAIJ API",
             }]
 
-    def buscar_legislacion(
-        self,
-        consulta: str,
-        limit: int = 5
-    ):
-        return self.buscar(
-            consulta=consulta,
-            tipo="legislacion",
-            limit=limit
-        )
+    def buscar_legislacion(self, consulta: str, limit: int = 5):
+        return self.buscar(consulta=consulta, tipo="legislacion", limit=limit)
+
 
 class Jurisprudencia:
     """
-    Módulo premium para búsqueda de fallos:
-    - Scraping del portal oficial
-    - Búsqueda semántica en FAISS externo
-    - Consulta a la API de SAIJ
-    Devuelve SIEMPRE una estructura uniforme.
+    Búsqueda de fallos / documentos:
+    - FAISS local
+    - Scraping portal (si responde)
+    - SAIJ para legislación
     """
 
     BASE_URL = "http://juriscivil.jusneuquen.gov.ar/"
@@ -94,7 +69,7 @@ class Jurisprudencia:
                 "link": self.base_url,
                 "tribunal": None,
                 "fecha": None,
-                "origen": "Portal oficial"
+                "origen": "Portal oficial",
             }]
 
         soup = BeautifulSoup(response.text, "html.parser")
@@ -126,9 +101,8 @@ class Jurisprudencia:
                 "link": href,
                 "tribunal": None,
                 "fecha": None,
-                "origen": "Portal oficial"
+                "origen": "Portal oficial",
             })
-
             vistos.add(titulo)
             if len(resultados) >= max_resultados:
                 break
@@ -139,138 +113,96 @@ class Jurisprudencia:
             "link": self.base_url,
             "tribunal": None,
             "fecha": None,
-            "origen": "Portal oficial"
+            "origen": "Portal oficial",
         }]
 
     # ============================================================
-    # FAISS EXTERNO
+    # FAISS LOCAL
     # ============================================================
     def buscar_fallos_semanticos(self, consulta: str, top_k=5) -> list[dict]:
         try:
-            resp = requests.get(
-                f"{FAISS_SERVER}/buscar",
-                params={"texto": consulta, "k": top_k},
-                timeout=10
-            )
-            resp.raise_for_status()
-            resultados = resp.json().get("resultados", [])
+            resultados = faiss_buscar_local(consulta, k=top_k)
         except Exception as e:
-            logger.error(f"Error al buscar en FAISS: {e}")
+            logger.error(f"Error al buscar en FAISS local: {e}")
             return [{
                 "titulo": "FAISS no disponible",
-                "contenido": "No se pudo conectar con el servidor FAISS.",
+                "contenido": "No se pudo consultar el índice FAISS local.",
                 "link": None,
                 "tribunal": None,
                 "fecha": None,
-                "origen": "FAISS externo"
+                "origen": "FAISS local",
             }]
 
         fallos = []
         for r in resultados:
-            texto = r.get("texto", "Fallo sin título")
-            respuesta = r.get("respuesta", "")
-            if not respuesta:
-                continue
+            texto = r.get("texto", "Documento sin título")
+            documento = r.get("documento", "FAISS")
             fallos.append({
-                "titulo": texto,
-                "contenido": respuesta[:600] + "...",
+                "titulo": documento,
+                "contenido": texto,
                 "link": None,
-                "tribunal": r.get("tribunal"),
-                "fecha": r.get("fecha"),
-                "origen": "FAISS externo"
+                "tribunal": None,
+                "fecha": None,
+                "origen": "FAISS local",
             })
 
         return fallos or [{
             "titulo": "Sin resultados en FAISS",
-            "contenido": "No se encontraron fallos relevantes en FAISS.",
+            "contenido": "No se encontraron documentos relevantes en FAISS.",
             "link": None,
             "tribunal": None,
             "fecha": None,
-            "origen": "FAISS externo"
+            "origen": "FAISS local",
         }]
-    # ============================================================
-    # SAIJ API
-    # ============================================================
-    def buscar_fallos_saij(
-        self,
-        consulta: str,
-        limit=5
-    ) -> list[dict]:
 
-        resultados = self.saij_api.buscar(
-            consulta,
-            tipo="legislacion",
-            limit=limit
-        )
-
+    # ============================================================
+    # SAIJ
+    # ============================================================
+    def buscar_fallos_saij(self, consulta: str, limit=5) -> list[dict]:
+        resultados = self.saij_api.buscar(consulta, tipo="legislacion", limit=limit)
         fallos = []
-
         for r in resultados:
-
             fallos.append({
                 "titulo": r.get("titulo", "Sin título"),
-                "contenido": (
-                    r.get("texto", "")[:600] + "..."
-                    if r.get("texto")
-                    else ""
-                ),
+                "contenido": (r.get("texto", "")[:600] + "...") if r.get("texto") else "",
                 "link": r.get("link"),
                 "tribunal": r.get("tribunal"),
                 "fecha": r.get("fecha"),
-                "origen": "SAIJ API"
+                "origen": "SAIJ API",
             })
-
         return fallos or [{
             "titulo": "Sin resultados en SAIJ",
             "contenido": "No se encontraron normas relevantes en SAIJ.",
             "link": None,
             "tribunal": None,
             "fecha": None,
-            "origen": "SAIJ API"
+            "origen": "SAIJ API",
         }]
 
-    # ============================================================
-    # LEGISLACIÓN (SAIJ)
-    # ============================================================
-    def buscar_legislacion(
-        self,
-        consulta: str,
-        limit=5
-    ) -> list[dict]:
-
-        resultados = self.saij_api.buscar_legislacion(
-            consulta,
-            limit=limit
-        )
-
+    def buscar_legislacion(self, consulta: str, limit=5) -> list[dict]:
+        resultados = self.saij_api.buscar_legislacion(consulta, limit=limit)
         normas = []
-
         for r in resultados:
-
             normas.append({
                 "titulo": (
                     ", ".join(r.get("descriptores", []))
                     if r.get("descriptores")
                     else f"Norma {r.get('uuid', '')}"
                 ),
-
                 "contenido": (
                     f"Jurisdicción: {r.get('jurisdiccion', 'No informada')} | "
                     f"Fecha: {r.get('fecha', 'No informada')}"
                 ),
-
                 "link": r.get("url"),
-
-                "origen": "SAIJ API"
+                "origen": "SAIJ API",
             })
-
         return normas or [{
             "titulo": "Sin normativa",
             "contenido": "No se encontraron normas relevantes.",
             "link": None,
-            "origen": "SAIJ API"
+            "origen": "SAIJ API",
         }]
-    
+
     # ============================================================
     # MÉTODO MAESTRO
     # ============================================================
@@ -279,37 +211,16 @@ class Jurisprudencia:
         consulta: str,
         top_k=5,
         incluir_scraping=True,
-        incluir_saij=True
+        incluir_saij=True,
     ) -> list[dict]:
-
         resultados = []
 
-        # 1. FAISS externo
-        resultados.extend(
-            self.buscar_fallos_semanticos(
-                consulta,
-                top_k
-            )
-        )
+        resultados.extend(self.buscar_fallos_semanticos(consulta, top_k))
 
-        # 2. Scraping oficial
         if incluir_scraping:
+            resultados.extend(self.buscar_fallos_scraping(consulta, top_k))
 
-            resultados.extend(
-                self.buscar_fallos_scraping(
-                    consulta,
-                    top_k
-                )
-            )
-
-        # SAIJ ya NO forma parte de la jurisprudencia.
-        # La normativa se consulta mediante:
-        # self.buscar_legislacion()
-
-        resultados.sort(
-            key=lambda x: x.get("fecha") or "",
-            reverse=True
-        )
+        resultados.sort(key=lambda x: x.get("fecha") or "", reverse=True)
 
         return resultados or [{
             "titulo": "Sin resultados",
@@ -317,34 +228,26 @@ class Jurisprudencia:
             "link": None,
             "tribunal": None,
             "fecha": None,
-            "origen": "Agente Laboral IA"
+            "origen": "Agente Laboral IA",
         }]
-    # ============================================================
-# INSTANCIA GLOBAL
-# ============================================================
+
 
 _juris = Jurisprudencia()
 
-
-# ============================================================
-# CONSULTA DE JURISPRUDENCIA
-# ============================================================
 
 def buscar_jurisprudencia(
     consulta: str,
     k: int = 5,
     incluir_scraping: bool = True,
-    incluir_saij: bool = True
+    incluir_saij: bool = True,
 ):
     try:
-
         resultados = _juris.buscar_fallos(
             consulta,
             top_k=k,
             incluir_scraping=incluir_scraping,
-            incluir_saij=incluir_saij
+            incluir_saij=incluir_saij,
         )
-
         if not resultados:
             resultados = [{
                 "titulo": "Sin resultados",
@@ -352,18 +255,15 @@ def buscar_jurisprudencia(
                 "link": None,
                 "tribunal": None,
                 "fecha": None,
-                "origen": "Agente Laboral IA"
+                "origen": "Agente Laboral IA",
             }]
-
         return {
             "consulta": consulta,
             "jurisprudencia_relevante": resultados,
             "detalle": "Consulta de jurisprudencia procesada correctamente.",
-            "origen": "Agente Laboral IA"
+            "origen": "Agente Laboral IA",
         }
-
     except Exception as e:
-
         return {
             "consulta": consulta,
             "jurisprudencia_relevante": [{
@@ -372,45 +272,31 @@ def buscar_jurisprudencia(
                 "link": None,
                 "tribunal": None,
                 "fecha": None,
-                "origen": "Agente Laboral IA"
+                "origen": "Agente Laboral IA",
             }],
             "detalle": f"Error en búsqueda de jurisprudencia: {e}",
-            "origen": "Agente Laboral IA"
+            "origen": "Agente Laboral IA",
         }
 
 
-# ============================================================
-# CONSULTA DE LEGISLACIÓN
-# ============================================================
-
-def buscar_legislacion(
-    consulta: str,
-    limit: int = 5
-):
+def buscar_legislacion(consulta: str, limit: int = 5):
     try:
-
-        resultados = _juris.buscar_legislacion(
-            consulta,
-            limit=limit
-        )
-
+        resultados = _juris.buscar_legislacion(consulta, limit=limit)
         return {
             "consulta": consulta,
             "normativa_relevante": resultados,
             "detalle": "Consulta normativa procesada correctamente.",
-            "origen": "Agente Laboral IA"
+            "origen": "Agente Laboral IA",
         }
-
     except Exception as e:
-
         return {
             "consulta": consulta,
             "normativa_relevante": [{
                 "titulo": "Error interno",
                 "contenido": f"No se pudo procesar la consulta: {e}",
                 "link": None,
-                "origen": "Agente Laboral IA"
+                "origen": "Agente Laboral IA",
             }],
             "detalle": f"Error en búsqueda normativa: {e}",
-            "origen": "Agente Laboral IA"
+            "origen": "Agente Laboral IA",
         }

@@ -1,60 +1,17 @@
 # backend/core/razonamiento/motor.py
-# Módulo central de razonamiento jurídico
-# Autor: Jorge (Proyecto IA Jurídico)
-# Descripción: Decide la acción a ejecutar según el tipo de consulta.
+# Compatibilidad: todo el razonamiento pasa por LaborLawyerAgent.
 
-from backend.core.razonamiento.clasificador import clasificar_consulta
-from backend.routes.consultar_documento import buscar_documento
-from backend.juris_search import buscar_jurisprudencia
+from backend.core.container import container
+
 
 def razonamiento_juridico(consulta: str):
     """
-    Procesa una consulta jurídica y decide la acción correspondiente.
-    Retorna un diccionario con tipo y respuesta.
+    Procesa una consulta jurídica usando el agente unificado.
+    Se mantiene esta función por si alguna ruta o import antiguo la usa.
     """
-
-    tipo = clasificar_consulta(consulta)
-
-    if tipo == "documental":
-        # Búsqueda en corpus legal (FAISS o base documental)
-        resultados = buscar_documento(consulta)
-        return {
-            "tipo": "documental",
-            "respuesta": resultados,
-            "detalle": "Consulta documental procesada correctamente."
-        }
-
-    elif tipo == "soporte":
-        # Explicación doctrinal o conceptual
-        explicacion = f"Explicación jurídica sobre: {consulta}"
-        return {
-            "tipo": "soporte",
-            "respuesta": explicacion,
-            "detalle": "Consulta de soporte jurídico procesada correctamente."
-        }
-
-    elif tipo == "workflow":
-        # Automatización de tareas o cálculo de plazos
-        checklist = f"Checklist de plazos y tareas para: {consulta}"
-        return {
-            "tipo": "workflow",
-            "respuesta": checklist,
-            "detalle": "Consulta de workflow jurídico procesada correctamente."
-        }
-
-    elif tipo == "jurisprudencia":
-        # Búsqueda de jurisprudencia
-        resultados = buscar_jurisprudencia(consulta)
-        return {
-            "tipo": "jurisprudencia",
-            "respuesta": resultados,
-            "detalle": "Consulta de jurisprudencia procesada correctamente."
-        }
-
-    else:
-        # Caso no clasificado
-        return {
-            "tipo": "indefinido",
-            "respuesta": "No pude clasificar la consulta. Revisá el texto o contexto.",
-            "detalle": "Tipo de consulta no reconocido."
-        }
+    resultado = container.agent.responder(consulta)
+    return {
+        "tipo": resultado.get("clasificacion", "consulta"),
+        "respuesta": resultado,
+        "detalle": "Procesado por LaborLawyerAgent.",
+    }

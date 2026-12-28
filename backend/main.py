@@ -5,10 +5,11 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
+from pydantic import BaseModel
 
 from backend.core.container import container
 
-# Routers (imports explícitos, más seguros)
+# Routers
 from backend.routes.health import router as health_router
 from backend.routes.analizar import router as analizar_router
 from backend.routes.feedback import router as feedback_router
@@ -16,10 +17,6 @@ from backend.routes.memoria import router as memoria_router
 from backend.routes.chat import router as chat_router
 from backend.routes.intereses import router as intereses_router
 from backend.routes.casos import router as casos_router
-
-# Razonamiento jurídico
-from backend.core.razonamiento.motor import razonamiento_juridico
-from pydantic import BaseModel
 
 # FAISS router
 from backend.faiss_index import search
@@ -35,7 +32,7 @@ logger = logging.getLogger("backend")
 app = FastAPI(
     title="Agente Laboral IA",
     version="1.0.0",
-    description="Asistente jurídico especializado en derecho laboral argentino."
+    description="Asistente jurídico especializado en derecho laboral argentino.",
 )
 
 
@@ -44,7 +41,7 @@ app = FastAPI(
 # ============================================================
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],          # Podés restringirlo en producción
+    allow_origins=["*"],  # Restringir en producción cuando tengas el dominio final
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -60,6 +57,7 @@ try:
 except Exception:
     logger.exception("Error al inicializar LaborLawyerAgent.")
 
+
 # ============================================================
 # Registrar routers
 # ============================================================
@@ -70,22 +68,27 @@ app.include_router(memoria_router)
 app.include_router(chat_router)
 app.include_router(intereses_router)
 app.include_router(casos_router)
-app.include_router(search.router)   # 👉 FAISS integrado aquí
+app.include_router(search.router)
 
 
 # ============================================================
-# Endpoint de razonamiento jurídico
+# Endpoint principal: unificado con LaborLawyerAgent
 # ============================================================
 class Consulta(BaseModel):
     texto: str
 
+
 @app.post("/consulta")
 async def procesar_consulta(payload: Consulta):
     """
-    Endpoint principal para procesar consultas jurídicas.
+    Endpoint principal. Todo el razonamiento pasa por LaborLawyerAgent.
     """
-    resultado = razonamiento_juridico(payload.texto)
-    return resultado
+    resultado = container.agent.responder(payload.texto)
+    return {
+        "tipo": resultado.get("clasificacion", "consulta"),
+        "respuesta": resultado,
+        "detalle": "Consulta procesada por LaborLawyerAgent.",
+    }
 
 
 # ============================================================
