@@ -1,59 +1,167 @@
-import json
-import unicodedata
-import requests
 
-from backend.config import llm_client as default_llm_client, MODEL_NAME, FAISS_SERVER
+import json
+import logging
+import unicodedata
+
+from backend.config import (
+    llm_client as default_llm_client,
+    MODEL_NAME,
+)
 from backend.juris_search import Jurisprudencia
 from backend.prompt import LABOR_LAWYER_PROMPT
 from backend.core.formatter import ResponseFormatter
 from backend.core.context_builder import ContextBuilder
-from backend.faiss_index.search import buscar_en_faiss as faiss_buscar_local
+from backend.faiss_index.search import (
+    buscar_en_faiss as faiss_buscar_local,
+)
+
+
+logger = logging.getLogger("backend.legal_agent")
 
 
 class LaborLawyerAgent:
     """
     Agente jurídico especializado en derecho argentino.
-    Integra FAISS, jurisprudencia, doctrina, casos, memoria y prompt jurídico.
+
+    Coordina:
+    - Recuperación documental FAISS.
+    - Búsqueda de jurisprudencia.
+    - Búsqueda normativa.
+    - Construcción de contexto.
+    - Generación mediante LLM.
+    - Persistencia de memoria y casos.
+
+    La recuperación de documentos no implica por sí sola
+    que sus contenidos estén jurídicamente verificados.
     """
 
     def __init__(self, db, llm_client=None):
+
         self.db = db
         self.llm_client = llm_client or default_llm_client
+
         self.buscador = Jurisprudencia()
         self.context_builder = ContextBuilder()
 
-    # ============================================================
-    # Utilidades
-    # ============================================================
-    def normalizar(self, texto: str) -> str:
-        texto = texto.lower()
+    # =========================================================
+    # UTILIDADES
+    # =========================================================
+
+    @staticmethod
+    def normalizar(texto: str) -> str:
+
+        texto = str(texto or "").lower()
+
         return "".join(
-            c for c in unicodedata.normalize("NFD", texto)
-            if unicodedata.category(c) != "Mn"
+            caracter
+            for caracter in unicodedata.normalize("NFD", texto)
+            if unicodedata.category(caracter) != "Mn"
         )
 
-    # ============================================================
-    # FAISS
-    # ============================================================
-    def guardar_en_faiss(self, texto: str, respuesta: str):
-        try:
-            requests.post(
-                f"{FAISS_SERVER}/guardar",
-                json={"texto": texto, "respuesta": respuesta},
-                timeout=10,
+    @staticmethod
+    def _es_resultado_util(resultado):
+
+        """
+        Descarta respuestas de error o mensajes de ausencia
+        que algunos conectores devuelven como si fueran
+        documentos.
+        """
+
+        if not isinstance(resultado, dict):
+            return False
+
+        titulo = str(
+            resultado.get("titulo", "")
+        ).strip().lower()
+
+        mensajes_invalidos = (
+            "sin resultados",
+            "sin normativa",
+            "sin fallos",
+            "no disponible",
+            "error interno",
+            "error de búsqueda",
+            "no se pudo conectar",
+        )
+
+        if any(mensaje in titulo for mensaje in mensajes_invalidos):
+            return False
+
+        contenido = str(
+            resultado.get("contenido")
+            or resultado.get("texto")
+            or ""
+        ).strip()
+
+        return bool(
+            titulo
+            or contenido
+            or resultado.get("link")
+            or resultado.get("url")
+        )
+
+    @classmethod
+    def _filtrar_resultados(cls, resultados):
+
+        if not isinstance(resultados, list):
+            return []
+
+        return [
+            resultado
+            for resultado in resultados
+            if cls._es_resultado_util(resultado)
+        ]
+
+    # =========================================================
+    # CLASIFICACIÓN
+    # =========================================================
+
+    def _clasificar(self, texto: str) -> str:
+
+        t = self.normalizar(texto)
+
+        if any(
+            palabra in t
+            for palabra in (
+                "contrato",
+                "convenio",
+                "clausula",
             )
-        except Exception as e:
-            print(f"Error al guardar en FAISS: {e}")
+        ):
+            return "Revisión de contrato"
+
+        if any(
+            palabra in t
+            for palabra in (
+                "despido",
+                "indemnizacion",
+                "conflicto laboral",
+                "reclamo laboral",
+            )
+        ):
+            return "Conflicto laboral"
+
+        return "Consulta general"
+
+    # =========================================================
+    # FAISS
+    # =========================================================
 
     def buscar_en_faiss(self, texto: str, k: int = 5):
+
         """
-        Búsqueda FAISS local.
-        En consultas laborales: varias queries + prioridad a ley_20744.
+        Recupera documentación mediante FAISS.
+
+        Para consultas laborales agrega consultas auxiliares.
+        La priorización por nombre de archivo es solamente
+        orientativa y no constituye validación jurídica.
         """
+
         t = self.normalizar(texto)
+
         es_laboral = any(
             palabra in t
-            for palabra in [
+            for palabra in (
                 "despido",
                 "indemnizacion",
                 "preaviso",
@@ -65,142 +173,410 @@ class LaborLawyerAgent:
                 "lct",
                 "20.744",
                 "20744",
-            ]
+            )
         )
 
         if es_laboral:
+
             consultas = [
                 texto,
                 "despido sin justa causa indemnización",
                 "indemnización por antigüedad despido",
-                "preaviso despido artículo ley contrato de trabajo",
+                "preaviso despido ley contrato de trabajo",
             ]
+
         else:
             consultas = [texto]
 
         todos = []
         vistos = set()
-        try:
-            for q in consultas:
-                for r in faiss_buscar_local(q, k=15):
-                    clave = (r.get("documento"), (r.get("texto") or "")[:100])
-                    if clave in vistos:
-                        continue
-                    vistos.add(clave)
-                    todos.append(r)
-        except Exception as e:
-            print(f"Error al buscar en FAISS local: {e}")
-            return []
+
+        for consulta in consultas:
+
+            try:
+
+                resultados = faiss_buscar_local(
+                    consulta,
+                    k=15
+                )
+
+            except Exception:
+                logger.exception(
+                    "Error durante la búsqueda FAISS."
+                )
+                continue
+
+            for resultado in resultados or []:
+
+                clave = (
+                    resultado.get("documento"),
+                    (resultado.get("texto") or "")[:150],
+                )
+
+                if clave in vistos:
+                    continue
+
+                vistos.add(clave)
+                todos.append(resultado)
 
         if not todos:
             return []
 
-        fuentes_laborales = ("ley_20744", "ley 20744")
-
         if es_laboral:
+
             prioritarios = []
             otros = []
-            for r in todos:
-                doc = (r.get("documento") or "").lower()
-                if any(f in doc for f in fuentes_laborales):
-                    prioritarios.append(r)
+
+            for resultado in todos:
+
+                documento = self.normalizar(
+                    resultado.get("documento", "")
+                )
+
+                if (
+                    "ley_20744" in documento
+                    or "ley 20744" in documento
+                    or "ley 20.744" in documento
+                ):
+                    prioritarios.append(resultado)
+
                 else:
-                    otros.append(r)
-            return (prioritarios + otros)[:k]
+                    otros.append(resultado)
 
-        return todos[:k]
+            todos = prioritarios + otros
 
-    # ============================================================
-    # Explicación doctrinal
-    # ============================================================
-    def explicar_concepto(self, texto: str) -> dict:
-        antecedentes = self.buscar_en_faiss(texto)
+        return todos[:max(1, min(int(k), 20))]
+
+    # =========================================================
+    # EXPLICACIÓN DOCUMENTAL
+    # =========================================================
+
+    def explicar_concepto(
+        self,
+        texto: str,
+        antecedentes=None
+    ) -> dict:
+
+        """
+        Resume el estado de la recuperación documental.
+
+        No genera doctrina ni presenta la recuperación
+        semántica como fundamento jurídico verificado.
+        """
+
+        antecedentes = antecedentes or []
+
         if antecedentes:
+
             return {
-                "explicacion": f"Se encontraron {len(antecedentes)} antecedentes similares en FAISS.",
-                "fuente": "Base FAISS local",
+                "explicacion": (
+                    f"Se recuperaron {len(antecedentes)} "
+                    "documentos mediante búsqueda semántica. "
+                    "Su pertinencia jurídica requiere análisis."
+                ),
+                "fuente": "Documentación FAISS local",
                 "antecedentes": antecedentes,
             }
 
-        fallos = self.buscador.buscar_fallos(consulta=texto, top_k=3)
-        if fallos:
-            f0 = fallos[0]
-            fuente = (
-                f"{f0.get('tribunal', 'Tribunal no especificado')} - "
-                f"{f0.get('fecha', 'Fecha no disponible')} ({f0.get('origen')})"
-            )
-            return {
-                "explicacion": f"Se hallaron {len(fallos)} antecedentes jurisprudenciales.",
-                "fuente": fuente,
-                "antecedentes": fallos,
-            }
-
         return {
-            "explicacion": "No se encontraron antecedentes documentales claros.",
-            "fuente": "Sin fuente disponible",
+            "explicacion": (
+                "No se recuperó documentación suficiente "
+                "mediante FAISS para esta consulta."
+            ),
+            "fuente": "Sin documentación recuperada",
             "antecedentes": [],
         }
 
-    # ============================================================
-    # Clasificación simple
-    # ============================================================
-    def _clasificar(self, texto: str) -> str:
-        t = texto.lower()
-        if "contrato" in t:
-            return "Revisión de contrato"
-        if "conflicto" in t or "despido" in t:
-            return "Conflicto laboral"
-        return "Consulta general"
+    # =========================================================
+    # JURISPRUDENCIA
+    # =========================================================
 
-    # ============================================================
-    # Generación de informe narrativo (fallback si falla el LLM)
-    # ============================================================
-    def _generar_informe(self, consulta: str, fallos: list) -> str:
-        informe = "⚖️ Informe Jurídico Automatizado\n\n"
-        informe += f"1. Consulta recibida:\n{consulta}\n\n"
+    def buscar_jurisprudencia(self, texto: str):
 
-        informe += "2. Explicación doctrinal:\n"
-        if fallos:
-            informe += f"Se hallaron {len(fallos)} antecedentes jurisprudenciales.\n"
-        else:
-            informe += "No se hallaron antecedentes.\n"
-        informe += "Fuente: FAISS y portal oficial\n\n"
+        try:
 
-        informe += "3. Jurisprudencia relevante:\n"
-        if fallos:
-            for fallo in fallos:
-                informe += f"- {fallo.get('titulo', 'Sin título')} (Fuente: {fallo.get('origen', 'N/D')})\n"
-        else:
-            informe += "No se encontraron antecedentes.\n"
+            resultados = self.buscador.buscar_fallos(
+                consulta=texto,
+                top_k=5
+            )
 
-        informe += "\n4. Fallos relacionados:\n"
-        informe += f"{len(fallos)} antecedentes encontrados.\n\n"
-        informe += "5. Clasificación del caso:\nConflicto laboral\n\n"
-        informe += "6. Recomendaciones:\nNo se generaron recomendaciones.\n\n"
-        informe += (
-            "7. Conclusión:\nEste informe es una aproximación automatizada basada en el "
-            "contexto disponible. No reemplaza la revisión jurídica especializada.\n"
-        )
-        return informe
+            return self._filtrar_resultados(resultados)
 
-    # ============================================================
-    # Lógica principal
-    # ============================================================
-    def responder(self, texto: str) -> dict:
-        clasificacion = self._clasificar(texto)
-        antecedentes_faiss = self.buscar_en_faiss(texto)
-        fallos_relacionados = self.buscador.buscar_fallos(consulta=texto, top_k=5)
-        normativa_relacionada = self.buscador.buscar_legislacion(consulta=texto, limit=5)
+        except Exception:
 
-        print("\n=== NORMATIVA ===")
-        print(normativa_relacionada)
-        print("=================\n")
+            logger.exception(
+                "Error al recuperar jurisprudencia."
+            )
 
-        doctrina = self.explicar_concepto(texto)
-        historial = self.db.listar_memoria(limit=5)
-        casos = self.db.listar_casos(limit=5)
+            return []
+
+    # =========================================================
+    # NORMATIVA
+    # =========================================================
+
+    def buscar_normativa(self, texto: str):
+
+        try:
+
+            resultados = self.buscador.buscar_legislacion(
+                consulta=texto,
+                limit=5
+            )
+
+            return self._filtrar_resultados(resultados)
+
+        except Exception:
+
+            logger.exception(
+                "Error al recuperar normativa."
+            )
+
+            return []
+
+    # =========================================================
+    # CONSTRUCCIÓN DEL PROMPT
+    # =========================================================
+
+    def construir_prompt(
+        self,
+        texto,
+        historial,
+        casos,
+        antecedentes_faiss,
+        fallos,
+        normativa,
+    ):
 
         contexto = self.context_builder.construir_contexto(
+            historial=historial,
+            casos=casos,
+            antecedentes_faiss=antecedentes_faiss,
+            fallos=fallos,
+            normativa=normativa,
+        )
+
+        prompt = LABOR_LAWYER_PROMPT.format(
+            historial=contexto["historial"],
+            casos=contexto["casos"],
+            faiss=contexto["faiss"],
+            jurisprudencia=contexto["jurisprudencia"],
+            normativa=contexto["normativa"],
+        )
+
+        return prompt
+
+    # =========================================================
+    # GENERACIÓN LLM
+    # =========================================================
+
+    def generar_respuesta(self, prompt, texto):
+
+        """
+        Genera una respuesta utilizando el proveedor LLM
+        configurado en config.py.
+
+        Devuelve None si no existe una respuesta válida.
+        """
+
+        respuesta = self.llm_client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {
+                    "role": "system",
+                    "content": prompt,
+                },
+                {
+                    "role": "user",
+                    "content": texto,
+                },
+            ],
+            temperature=0.2,
+            max_tokens=2000,
+        )
+
+        if not respuesta.choices:
+            return None
+
+        contenido = respuesta.choices[0].message.content
+
+        if not contenido or not contenido.strip():
+            return None
+
+        return ResponseFormatter.formatear_respuesta(
+            contenido
+        )
+
+    # =========================================================
+    # RESPUESTA DE CONTINGENCIA
+    # =========================================================
+
+    def generar_respuesta_fallida(
+        self,
+        texto,
+        error_generacion=True,
+    ):
+
+        """
+        No inventa un informe jurídico cuando el proveedor
+        de IA no está disponible.
+        """
+
+        mensaje = (
+            "No fue posible generar el análisis jurídico "
+            "solicitado debido a un problema en el servicio "
+            "de inteligencia artificial."
+            if error_generacion
+            else
+            "No fue posible generar el análisis solicitado."
+        )
+
+        return (
+            "ESTADO: GENERACIÓN NO COMPLETADA\n\n"
+            f"CONSULTA RECIBIDA:\n{texto}\n\n"
+            f"DETALLE:\n{mensaje}\n\n"
+            "No se ha generado una conclusión jurídica. "
+            "Los documentos recuperados no deben interpretarse "
+            "como un análisis jurídico validado. "
+            "Intentá nuevamente cuando el servicio esté disponible."
+        )
+
+    # =========================================================
+    # PERSISTENCIA
+    # =========================================================
+
+    def guardar_resultado(
+        self,
+        texto,
+        clasificacion,
+        informe,
+        fallos,
+        normativa,
+    ):
+
+        """
+        Guarda únicamente respuestas generadas correctamente.
+
+        La persistencia no debe impedir que se entregue
+        una respuesta válida al usuario.
+        """
+
+        try:
+
+            self.db.guardar_memoria(
+                tipo=clasificacion,
+                texto=texto,
+                resultado=informe,
+                fallos_relacionados=fallos,
+            )
+
+        except Exception:
+
+            logger.exception(
+                "No se pudo guardar la memoria del agente."
+            )
+
+        if clasificacion in (
+            "Revisión de contrato",
+            "Conflicto laboral",
+        ):
+
+            try:
+
+                self.db.guardar_caso(
+                    tipo=clasificacion,
+                    texto=texto,
+                    normativa=json.dumps(
+                        normativa,
+                        ensure_ascii=False,
+                    ),
+                    jurisprudencia=json.dumps(
+                        fallos,
+                        ensure_ascii=False,
+                    ),
+                    resultado=informe,
+                )
+
+            except Exception:
+
+                logger.exception(
+                    "No se pudo guardar el caso jurídico."
+                )
+
+    # =========================================================
+    # LÓGICA PRINCIPAL
+    # =========================================================
+
+    def responder(self, texto: str) -> dict:
+
+        texto = str(texto or "").strip()
+
+        if not texto:
+            raise ValueError(
+                "La consulta no puede estar vacía."
+            )
+
+        clasificacion = self._clasificar(texto)
+
+        # -----------------------------------------------------
+        # 1. Recuperar documentación
+        # -----------------------------------------------------
+
+        antecedentes_faiss = self.buscar_en_faiss(
+            texto,
+            k=5,
+        )
+
+        fallos_relacionados = self.buscar_jurisprudencia(
+            texto
+        )
+
+        normativa_relacionada = self.buscar_normativa(
+            texto
+        )
+
+        doctrina = self.explicar_concepto(
+            texto,
+            antecedentes=antecedentes_faiss,
+        )
+
+        # -----------------------------------------------------
+        # 2. Recuperar antecedentes de trabajo
+        # -----------------------------------------------------
+
+        try:
+
+            historial = self.db.listar_memoria(
+                limit=5
+            ) or []
+
+        except Exception:
+
+            logger.exception(
+                "No se pudo recuperar el historial."
+            )
+
+            historial = []
+
+        try:
+
+            casos = self.db.listar_casos(
+                limit=5
+            ) or []
+
+        except Exception:
+
+            logger.exception(
+                "No se pudieron recuperar los casos."
+            )
+
+            casos = []
+
+        # -----------------------------------------------------
+        # 3. Construir contexto
+        # -----------------------------------------------------
+
+        prompt_final = self.construir_prompt(
+            texto=texto,
             historial=historial,
             casos=casos,
             antecedentes_faiss=antecedentes_faiss,
@@ -208,78 +584,119 @@ class LaborLawyerAgent:
             normativa=normativa_relacionada,
         )
 
-        prompt_final = LABOR_LAWYER_PROMPT.format(
-            historial=contexto["historial"],
-            casos=contexto["casos"],
-            faiss=contexto["faiss"],
-            jurisprudencia=contexto["jurisprudencia"],
-            normativa=contexto["normativa"],
-        ) + f"\n\n=== CONSULTA DEL USUARIO ===\n{texto}\n"
-
-        informe = None
-
-        print("\n=== ESTADISTICAS DE CONTEXTO ===")
-        print("FAISS:", len(antecedentes_faiss))
-        for a in antecedentes_faiss:
-            print(" -", a.get("documento"), "|", (a.get("texto") or "")[:80])
-        print("Jurisprudencia:", len(fallos_relacionados))
-        print("Normativa:", len(normativa_relacionada))
-        print("Longitud prompt:", len(prompt_final))
-        print("================================\n")
-
-        try:
-            resp = self.llm_client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=[
-                    {"role": "system", "content": prompt_final},
-                    {"role": "user", "content": texto},
-                ],
-                temperature=0.2,
-                max_tokens=1500,
-            )
-            informe = resp.choices[0].message.content
-            print("\n=== RESPUESTA DEL LLM ===")
-            print("Respuesta recibida correctamente")
-            print("=========================\n")
-        except Exception:
-            import traceback
-            print("\n" + "=" * 80)
-            print("ERROR LLM")
-            print("=" * 80)
-            traceback.print_exc()
-            print("=" * 80 + "\n")
-
-        if not informe:
-            informe = self._generar_informe(texto, fallos_relacionados)
-
-        informe = ResponseFormatter.formatear_respuesta(informe or "")
-
-        self.db.guardar_memoria(
-            tipo=clasificacion,
-            texto=texto,
-            resultado=informe,
-            fallos_relacionados=fallos_relacionados,
+        logger.info(
+            "Contexto jurídico preparado: FAISS=%s, "
+            "jurisprudencia=%s, normativa=%s, prompt_chars=%s",
+            len(antecedentes_faiss),
+            len(fallos_relacionados),
+            len(normativa_relacionada),
+            len(prompt_final),
         )
 
-        if clasificacion in ["Revisión de contrato", "Conflicto laboral"]:
-            self.db.guardar_caso(
-                tipo=clasificacion,
+        # -----------------------------------------------------
+        # 4. Generar respuesta
+        # -----------------------------------------------------
+
+        informe = None
+        generacion_exitosa = False
+
+        try:
+
+            informe = self.generar_respuesta(
+                prompt=prompt_final,
                 texto=texto,
-                normativa="Normativa aplicable pendiente de extracción.",
-                jurisprudencia=json.dumps(fallos_relacionados, ensure_ascii=False),
-                resultado=informe,
             )
+
+            generacion_exitosa = bool(informe)
+
+        except Exception:
+
+            logger.exception(
+                "Error al generar respuesta mediante LLM."
+            )
+
+        if not generacion_exitosa:
+
+            informe = self.generar_respuesta_fallida(
+                texto
+            )
+
+        # -----------------------------------------------------
+        # 5. Guardar únicamente generación exitosa
+        # -----------------------------------------------------
+
+        if generacion_exitosa:
+
+            self.guardar_resultado(
+                texto=texto,
+                clasificacion=clasificacion,
+                informe=informe,
+                fallos=fallos_relacionados,
+                normativa=normativa_relacionada,
+            )
+
+        # -----------------------------------------------------
+        # 6. Respuesta estructurada
+        # -----------------------------------------------------
 
         return {
             "consulta": texto,
+
             "clasificacion": clasificacion,
-            "explicacion_doctrinal": doctrina["explicacion"],
-            "fuente_doctrina": doctrina["fuente"],
-            "fallos_relacionados": fallos_relacionados,
-            "antecedentes_faiss": antecedentes_faiss,
-            "informe": informe,
-            "conclusion": (
-                "Este informe es una aproximación automatizada basada únicamente en el contexto disponible. "
-                "No reemplaza la revisión jurídica especializada."
+
+            "explicacion_doctrinal": (
+                doctrina["explicacion"]
             ),
+
+            "fuente": doctrina["fuente"],
+            "fuente_doctrina": doctrina["fuente"],
+
+            "fallos_relacionados": (
+                fallos_relacionados
+            ),
+
+            "jurisprudencia_relevante": (
+                fallos_relacionados
+            ),
+
+            "normativa_relevante": (
+                normativa_relacionada
+            ),
+
+            "antecedentes_faiss": (
+                antecedentes_faiss
+            ),
+
+            "informe": informe,
+
+            "recomendaciones": (
+                "Revisar las fuentes documentales, "
+                "la jurisdicción y la vigencia normativa "
+                "antes de utilizar el análisis profesionalmente."
+                if generacion_exitosa
+                else
+                "Reintentar el análisis cuando el servicio "
+                "de inteligencia artificial esté disponible."
+            ),
+
+            "conclusion": (
+                "El análisis generado requiere revisión "
+                "profesional y verificación de las fuentes "
+                "jurídicas citadas."
+                if generacion_exitosa
+                else
+                "No se generó una conclusión jurídica."
+            ),
+
+            "estado_generacion": (
+                "exitosa"
+                if generacion_exitosa
+                else "fallida"
+            ),
+
+            "cantidad_fuentes": {
+                "documentos": len(antecedentes_faiss),
+                "jurisprudencia": len(fallos_relacionados),
+                "normativa": len(normativa_relacionada),
+            },
         }

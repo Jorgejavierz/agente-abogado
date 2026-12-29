@@ -1,174 +1,275 @@
+
 from backend.core.formatter import ResponseFormatter
 
 
 class ContextBuilder:
     """
-    Construye el contexto completo del agente jurídico.
+    Construye el contexto del agente jurídico.
 
-    Combina:
-    - historial
-    - casos
-    - antecedentes FAISS
-    - jurisprudencia
-    - normativa
+    Separa:
+    - Historial conversacional.
+    - Casos anteriores.
+    - Documentación recuperada mediante FAISS.
+    - Jurisprudencia.
+    - Legislación.
+
+    Importante:
+    El historial y los casos son antecedentes de trabajo,
+    no fuentes jurídicas verificadas.
     """
 
-    def __init__(self, max_historial=5, max_casos=5, max_fallos=5):
+    def __init__(
+        self,
+        max_historial=5,
+        max_casos=5,
+        max_fallos=5,
+        max_normas=5,
+        max_documentos=5,
+        max_chars_documento=5000,
+    ):
         self.max_historial = max_historial
         self.max_casos = max_casos
         self.max_fallos = max_fallos
+        self.max_normas = max_normas
+        self.max_documentos = max_documentos
+        self.max_chars_documento = max_chars_documento
 
-    # ============================================================
+    @staticmethod
+    def _valor(objeto, *claves, default="No informado"):
+        """Obtiene el primer valor disponible entre varias claves."""
+
+        if not isinstance(objeto, dict):
+            return default
+
+        for clave in claves:
+            valor = objeto.get(clave)
+
+            if valor is not None and str(valor).strip():
+                return str(valor).strip()
+
+        return default
+
+    @staticmethod
+    def _orden_cronologico(registros, limite):
+        """
+        La DB devuelve primero los registros más recientes.
+        Seleccionamos los más recientes y los mostramos
+        del más antiguo al más nuevo.
+        """
+
+        if not registros:
+            return []
+
+        return list(reversed(registros[:limite]))
+
+    @staticmethod
+    def _limpiar(texto):
+        return ResponseFormatter.limpiar_texto(str(texto or ""))
+
+    # =========================================================
     # HISTORIAL
-    # ============================================================
+    # =========================================================
 
     def construir_historial(self, historial):
 
         if not historial:
-            return "No hay historial previo."
+            return "No hay historial conversacional previo."
+
+        registros = self._orden_cronologico(
+            historial,
+            self.max_historial
+        )
 
         partes = []
 
-        for h in historial[-self.max_historial:]:
+        for registro in registros:
 
-            consulta = h.get("consulta", "N/A")
+            consulta = self._valor(
+                registro,
+                "texto",
+                "consulta",
+                default="Consulta no disponible"
+            )
 
-            respuesta = (
-                h.get("respuesta", "")[:500]
-                if h.get("respuesta")
-                else "N/A"
+            respuesta = self._valor(
+                registro,
+                "resultado",
+                "respuesta",
+                default="Respuesta no disponible"
             )
 
             partes.append(
-                f"Consulta: {consulta}\n"
-                f"Respuesta: {respuesta}"
+                f"Consulta anterior:\n{consulta}\n\n"
+                f"Respuesta anterior:\n{respuesta[:1000]}"
             )
 
-        return "\n\n".join(partes)
+        return "\n\n---\n\n".join(partes)
 
-    # ============================================================
+    # =========================================================
     # CASOS
-    # ============================================================
+    # =========================================================
 
     def construir_casos(self, casos):
 
         if not casos:
-            return "No hay casos guardados."
+            return "No hay casos anteriores registrados."
+
+        registros = self._orden_cronologico(
+            casos,
+            self.max_casos
+        )
 
         partes = []
 
-        for c in casos[-self.max_casos:]:
-
-            resultado = (
-                c.get("resultado", "")[:500]
-                if c.get("resultado")
-                else ""
-            )
+        for caso in registros:
 
             partes.append(
-                f"Caso #{c.get('id')}\n"
-                f"Tipo: {c.get('tipo')}\n"
-                f"Consulta: {c.get('texto')}\n"
-                f"Resultado: {resultado}"
+                f"Identificador: {self._valor(caso, 'id')}\n"
+                f"Tipo: {self._valor(caso, 'tipo')}\n"
+                f"Consulta: {self._valor(caso, 'texto')}\n"
+                f"Resultado anterior: "
+                f"{self._valor(caso, 'resultado')[:1000]}\n"
+                f"Normativa registrada: "
+                f"{self._valor(caso, 'normativa')}\n"
+                f"Fecha: {self._valor(caso, 'timestamp')}"
             )
 
-        return "\n\n".join(partes)
+        return "\n\n---\n\n".join(partes)
 
-    # ============================================================
-    # FAISS
-    # ============================================================
+    # =========================================================
+    # DOCUMENTACIÓN FAISS
+    # =========================================================
 
     def construir_faiss(self, antecedentes):
 
         if not antecedentes:
-            return "No se encontraron antecedentes en FAISS."
+            return "No se recuperaron documentos desde FAISS."
 
         partes = []
 
-        for a in antecedentes[:5]:
+        for i, documento in enumerate(
+            antecedentes[:self.max_documentos],
+            start=1
+        ):
 
-            partes.append(
-                f"Documento: {a.get('documento', 'Sin fuente')}\n"
-                f"Contenido: {a.get('texto', '')}"
+            fuente = self._valor(
+                documento,
+                "documento",
+                "fuente"
             )
 
-        return "\n\n".join(partes)
+            contenido = self._valor(
+                documento,
+                "texto",
+                default=""
+            )
 
-    # ============================================================
+            distancia = documento.get("distancia")
+
+            partes.append(
+                f"[D{i}]\n"
+                f"Fuente declarada: {fuente}\n"
+                f"Distancia FAISS: {distancia}\n"
+                f"Contenido:\n"
+                f"{contenido[:self.max_chars_documento]}"
+            )
+
+        return "\n\n---\n\n".join(partes)
+
+    # =========================================================
     # JURISPRUDENCIA
-    # ============================================================
+    # =========================================================
 
     def construir_jurisprudencia(self, fallos):
 
         if not fallos:
-            return "No se encontraron antecedentes jurisprudenciales."
+            return "No se recuperaron fallos jurisprudenciales."
 
         partes = []
 
-        for f in fallos[:self.max_fallos]:
+        for i, fallo in enumerate(
+            fallos[:self.max_fallos],
+            start=1
+        ):
 
             partes.append(
-                f"Título: {f.get('titulo')}\n"
-                f"Origen: {f.get('origen')}\n"
-                f"Tribunal: {f.get('tribunal')}\n"
-                f"Fecha: {f.get('fecha')}\n"
-                f"Contenido: {f.get('contenido')}"
+                f"[J{i}]\n"
+                f"Título: {self._valor(fallo, 'titulo')}\n"
+                f"Tribunal: {self._valor(fallo, 'tribunal')}\n"
+                f"Fecha: {self._valor(fallo, 'fecha')}\n"
+                f"Origen: {self._valor(fallo, 'origen')}\n"
+                f"Identificador: "
+                f"{self._valor(fallo, 'id', 'uuid')}\n"
+                f"Enlace: {self._valor(fallo, 'link', 'url')}\n"
+                f"Contenido:\n"
+                f"{self._valor(fallo, 'contenido', 'texto', default='')[:self.max_chars_documento]}"
             )
 
-        return "\n\n".join(partes)
+        return "\n\n---\n\n".join(partes)
 
-    # ============================================================
+    # =========================================================
     # NORMATIVA
-    # ============================================================
+    # =========================================================
 
     def construir_normativa(self, normas):
 
         if not normas:
-            return "No se encontró normativa aplicable."
+            return "No se recuperó normativa desde las fuentes consultadas."
 
         partes = []
 
-        for n in normas[:5]:
+        for i, norma in enumerate(
+            normas[:self.max_normas],
+            start=1
+        ):
 
             partes.append(
-                f"Título: {n.get('titulo')}\n"
-                f"Origen: {n.get('origen')}\n"
-                f"Contenido: {n.get('contenido')}"
+                f"[N{i}]\n"
+                f"Título: {self._valor(norma, 'titulo')}\n"
+                f"Número de norma: "
+                f"{self._valor(norma, 'numero', 'numero_norma')}\n"
+                f"Jurisdicción: "
+                f"{self._valor(norma, 'jurisdiccion')}\n"
+                f"Origen: {self._valor(norma, 'origen')}\n"
+                f"Fecha: {self._valor(norma, 'fecha')}\n"
+                f"Enlace: {self._valor(norma, 'link', 'url')}\n"
+                f"Contenido:\n"
+                f"{self._valor(norma, 'contenido', 'texto', default='')[:self.max_chars_documento]}"
             )
 
-        return "\n\n".join(partes)
-    
-    # ============================================================
+        return "\n\n---\n\n".join(partes)
+
+    # =========================================================
     # CONTEXTO FINAL
-    # ============================================================
+    # =========================================================
 
     def construir_contexto(
         self,
-        historial,
-        casos,
+        historial=None,
+        casos=None,
         antecedentes_faiss=None,
         fallos=None,
-        normativa=None
+        normativa=None,
     ):
 
         return {
-            "historial": ResponseFormatter.limpiar_texto(
-                self.construir_historial(historial)
+            "historial": self._limpiar(
+                self.construir_historial(historial or [])
             ),
 
-            "casos": ResponseFormatter.limpiar_texto(
-                self.construir_casos(casos)
+            "casos": self._limpiar(
+                self.construir_casos(casos or [])
             ),
 
-            "faiss": ResponseFormatter.limpiar_texto(
+            "faiss": self._limpiar(
                 self.construir_faiss(antecedentes_faiss or [])
             ),
 
-            "jurisprudencia": ResponseFormatter.limpiar_texto(
+            "jurisprudencia": self._limpiar(
                 self.construir_jurisprudencia(fallos or [])
             ),
 
-            "normativa": ResponseFormatter.limpiar_texto(
+            "normativa": self._limpiar(
                 self.construir_normativa(normativa or [])
             ),
         }
